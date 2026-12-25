@@ -1,9 +1,11 @@
 import { parse, isoDate, placeKey } from './parse.js';
 import { lookup, candidates, compare, locationFits, nameKey } from './match.js';
 import * as db from './db.js';
+import { listen, say, hush, prime, keyboardOnly, canRetry, useKeyboard, talksBack, setTalksBack } from './voice.js';
+import { roomArt, micArt, keyboardArt, spotKind, spotColor, spotOrder } from './draw.js';
 
 let items = [];
-const home = { text: '', result: null, listening: false, hint: '' };
+const home = { said: '', result: null, undo: null };
 
 // ---- small helpers ----
 
@@ -76,6 +78,8 @@ const knownPeople = () => [...new Map(items.flatMap((i) => i.events).filter((e) 
 
 // ---- saving ----
 
+const flag = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+
 function countChange() {
   try { localStorage.setItem('gb-changes', String(Number(localStorage.getItem('gb-changes') || 0) + 1)); } catch { /* storage off */ }
 }
@@ -144,13 +148,13 @@ function row(item, extra) {
 
 const list = (some, extra) => h('ul', { class: 'list' }, some.map((i) => row(i, extra?.(i))));
 
-function answer(item, note) {
+function answer(item, picture = false) {
   const now = latest(item);
   return h('article', { class: 'answer' },
-    note && h('p', { class: 'note' }, note),
     h('div', { class: 'answer-top' }, h('h2', {}, h('a', { href: link(item) }, item.name)), photoImg(item, 'photo-md')),
     tape(now, true),
     now && h('p', { class: 'when' }, `${now.kind === 'lend' ? 'Since' : 'Put there'} ${niceDate(now.date)}`),
+    picture && now?.kind === 'put' && roomDiagram(placeKey(now.place) || NO_ROOM, item),
     before(item).map((e) => h('div', { class: 'before' }, h('span', { class: 'when' }, 'Before that'), tape(e), h('span', { class: 'when' }, niceDate(e.date)))),
     h('div', { class: 'actions' }, ...itemActions(item), h('a', { class: 'btn quiet', href: link(item) }, 'History')));
 }
@@ -164,23 +168,49 @@ function itemActions(item) {
       h('button', { type: 'button', class: 'btn', onclick: () => openForm({ item, kind: 'lend', title: `Lend out ${item.name}` }) }, 'Lend it')];
 }
 
-// ---- home: say it, ask it ----
+// ---- understanding a sentence ----
 
-function submit(text) {
-  home.text = text;
-  home.hint = '';
+/** Shows something on the answer page. */
+function show(result) {
+  home.result = result;
+  if (location.hash === '#/answer') render(); else location.hash = '#/answer';
+}
+
+function submit(text, { spoken = false } = {}) {
   const r = parse(text, knownPlaces());
-  if (r.type === 'empty') return render();
-  if (['put', 'return', 'lend'].includes(r.type)) return openFromSentence(r, text);
+  if (r.type === 'empty') return;
+  home.said = text;
+  if (['put', 'return', 'lend'].includes(r.type)) { openCheck(r, text, spoken); return; }
   if (r.type === 'unknown') {
     const found = r.negative ? { sure: [], maybe: [] } : lookup(r.item, items);
     // Just a name, like "drill": show it if we know it, otherwise offer to save it.
-    if (found.sure.length || found.maybe.length) { home.result = { type: 'ask', item: r.item, bare: true }; return render(); }
-    return openFromSentence({ ...r, type: 'put', place: '', spot: '' }, text, "I couldn't tell where it is. Fill in what's missing.");
+    if (!found.sure.length && !found.maybe.length) {
+      openFromSentence({ ...r, type: 'put', place: '', spot: '' }, text, 'I couldn’t tell where it is. Fill in what’s missing.');
+      if (spoken) say('I didn’t catch where it is.');
+      return;
+    }
+    r.type = 'ask';
+    r.bare = true;
   }
-  home.result = r;
-  return render();
+  show(r);
+  if (spoken) say(outLoud(r));
 }
+
+const spokenPlace = (e) => (e.kind === 'lend' ? `${e.person} has it` : [e.place, e.spot].filter(Boolean).join(', '));
+
+function outLoud(r) {
+  const names = (some) => some.slice(0, 5).map((i) => i.name).join(', ');
+  if (r.type === 'ask') {
+    const { sure, maybe } = lookup(r.item, items);
+    if (sure.length) return sure.slice(0, 2).filter((m) => latest(m.item)).map((m) => `${m.item.name}: ${spokenPlace(latest(m.item))}.`).join(' ');
+    return maybe.length ? `I’m not sure. The closest thing I have is ${maybe[0].item.name}.` : `I don’t have ${r.item} saved yet.`;
+  }
+  const found = r.type === 'browse' ? browse(r.where) : lentTo(r);
+  return found.length ? `${plural(found.length, 'thing')}. ${names(found)}.` : 'Nothing there.';
+}
+
+const browse = (where) => items.filter((i) => latest(i)?.kind === 'put' && locationFits(where, latest(i).place, latest(i).spot)).sort(byName);
+const lentTo = (r) => lentItems().filter((i) => r.type === 'lentAll' || compare(r.person, latest(i).person).score >= 0.6);
 
 function openFromSentence(r, said, warning) {
   openForm({
@@ -189,36 +219,281 @@ function openFromSentence(r, said, warning) {
   });
 }
 
-function homeResult() {
+// ---- say it back, then save ----
+
+let stopAuto = () => {};
+
+/**
+ * The quick check. When everything is clear it reads the answer back and, if it was spoken, saves
+ * by itself after a few seconds. If anything is missing or in doubt it stops and asks.
+ */
+function openCheck(r, said, spoken) {
+  const sheet = $('#sheet');
+  const lend = r.type === 'lend';
+  const { exact, similar } = candidates(r.item, items);
+  const options = exact.length ? exact : similar;
+  const unsure = exact.length > 1 || (!exact.length && similar.length > 0);
+  const missing = lend ? !r.person : !r.place && !r.spot && r.type !== 'return';
+
+  const toForm = (warning) => openFromSentence(r, said, warning);
+  if (missing) {
+    const need = lend ? 'Who has it? Fill in a name.' : 'Where is it? Fill in what’s missing.';
+    toForm(need);
+    if (spoken) say(need.split('?')[0] + '?');
+    return;
+  }
+
+  const finish = (old) => {
+    let { place, spot } = r;
+    if (r.type === 'return' && !place && !spot) {
+      const from = old && lastPut(old);
+      if (!from) { toForm('Where is it now? Fill in what’s missing.'); if (spoken) say('Where is it now?'); return null; }
+      ({ place, spot } = from);
+    }
+    return { id: newId(), kind: lend ? 'lend' : 'put', place: lend ? '' : place, spot: lend ? '' : spot, person: lend ? r.person : '', date: r.date, ts: Date.now(), said };
+  };
+  const saveAs = (old) => { const entry = finish(old); if (entry) { stopAuto(); guard(() => commit({ old, label: r.item, entry })); } };
+
+  const bottom = h('div', { class: 'check-more' },
+    h('button', { type: 'button', class: 'btn big', onclick: () => { hush(); toForm(); } }, 'Fix it'),
+    h('button', { type: 'button', class: 'btn big quiet', onclick: () => sheet.close() }, 'Don’t save'));
+  const draw = (...kids) => {
+    stopAuto();
+    sheet.replaceChildren(h('div', { class: 'stack check' }, h('p', { class: 'when' }, 'I heard ', h('q', {}, said)), kids, bottom));
+    if (!sheet.open) sheet.showModal();
+    sheet.scrollTop = 0;
+    const title = $('#sheet-title');
+    title.tabIndex = -1;
+    title.focus();
+  };
+
+  if (unsure) {
+    const one = options.length === 1 && options[0].item.name;
+    draw(h('h2', { id: 'sheet-title' }, one ? `Is this your ${one}?` : `Which one is “${r.item}”?`),
+      options.map((m) => h('button', { type: 'button', class: 'choice', onclick: () => saveAs(m.item) },
+        h('span', { class: 'answer-top' }, h('b', {}, one ? 'Yes, same one' : m.item.name), photoImg(m.item)), tape(latest(m.item)))),
+      h('button', { type: 'button', class: 'choice', onclick: () => saveAs(null) }, h('b', {}, one ? 'No, it’s a new one' : 'None of these, it’s new')));
+    if (spoken) say(one ? `Is this your ${one}?` : `Which ${r.item} is it?`);
+    return;
+  }
+
+  const old = exact[0]?.item || null;
+  const entry = finish(old);
+  if (!entry) return;
+  const name = old?.name || r.item;
+  const label = h('span', {}, 'Save now');
+  const save = h('button', { type: 'button', class: 'btn primary big save-now', onclick: () => saveAs(old) }, label);
+  draw(h('h2', { id: 'sheet-title' }, name), tape(entry, true),
+    entry.date !== today() && h('p', { class: 'when' }, `Date: ${niceDate(entry.date)}`),
+    old && latest(old) && h('p', { class: 'when' }, 'It was: ', spokenPlace(latest(old))),
+    save);
+  if (!spoken) return;
+
+  // Counts down where they can see it. Fix it, Don't save, or leaving the app all stop it.
+  let left = 5;
+  let talking = true;
+  const tick = () => {
+    label.textContent = left > 0 ? `Saving in ${left}` : 'Saving';
+    if (left <= 0 && !talking) { saveAs(old); return; }
+    left--;
+  };
+  save.classList.add('counting');
+  const timer = setInterval(tick, 1000);
+  const away = () => { if (document.hidden) stopAuto(); };
+  document.addEventListener('visibilitychange', away);
+  stopAuto = () => {
+    clearInterval(timer);
+    document.removeEventListener('visibilitychange', away);
+    save.classList.remove('counting');
+    label.textContent = 'Save now';
+    stopAuto = () => {};
+  };
+  tick();
+  say(`Got it. ${lend ? `${entry.person} has the ${name}` : `${name}. ${spokenPlace(entry)}`}.`).then(() => { talking = false; });
+}
+
+/** Saves one entry onto an item, old or new, and shows it with an Undo. */
+async function commit({ old, label, entry, photo, learn = true }) {
+  const item = old ? { ...old, aliases: [...old.aliases], events: old.events.filter((e) => e.id !== entry.id).concat(entry) } : { id: newId(), name: label, aliases: [], events: [entry] };
+  // You said it's the same thing, so this word finds it from now on.
+  if (old && learn && ![old.name, ...old.aliases].some((n) => nameKey(n) === nameKey(label))) item.aliases.push(label);
+  await store(item, photo);
+  $('#sheet').close();
+  if (learn) {
+    home.undo = photo === undefined ? { id: item.id, was: old } : null;
+    show({ type: 'saved', id: item.id });
+  }
+  toast(latest(item).id === entry.id || !learn ? 'Saved' : 'Saved to its history. A newer entry is still the current one.');
+  return item;
+}
+
+const undo = () => guard(async () => {
+  const { id, was } = home.undo;
+  if (was) await store({ ...was });
+  else { await db.deleteItem(id); items = items.filter((i) => i.id !== id); countChange(); }
+  home.undo = null;
+  home.result = null;
+  toast('Undone. Nothing was saved.');
+  location.hash = '#/';
+});
+
+// ---- talking ----
+
+let hearing = null;
+
+function openTalk(...kids) {
+  const pane = $('#talk');
+  pane.replaceChildren(h('div', { class: 'stack' }, kids, h('button', { type: 'button', class: 'btn big quiet', onclick: () => pane.close() }, 'Cancel')));
+  if (!pane.open) pane.showModal();
+}
+
+/** The one button for everything: listens if the phone allows it, otherwise opens the keyboard's own microphone. */
+function talk() {
+  if ($('#sheet').open) $('#sheet').close();
+  if (keyboardOnly()) { prime(); typeIt({ dictate: true }); return; }
+  const words = h('p', { class: 'heard', 'aria-live': 'polite' }, 'Go ahead, I’m listening');
+  const tip = h('p', { class: 'when' }, 'Stop talking when you’re done. I’ll do the rest.');
+  openTalk(h('div', { class: 'ear', id: 'talk-title', role: 'img', 'aria-label': 'Listening' }, micArt()), words, tip,
+    h('button', { type: 'button', class: 'btn primary big', onclick: () => hearing?.finish() }, 'Done'),
+    h('button', { type: 'button', class: 'btn big', onclick: () => { stopHearing(); typeIt({ dictate: true }); } }, 'Use the keyboard'));
+  hearing = listen({
+    onWords: (t) => { words.textContent = t; words.classList.add('live'); },
+    onSlow: () => { tip.textContent = 'If your phone asks to use the microphone, tap Allow.'; },
+    onDone: (t) => { hearing = null; $('#talk').close(); submit(t, { spoken: true }); },
+    onFail: (why) => {
+      hearing = null;
+      if (!$('#talk').open) return;
+      if (why === 'silence') {
+        openTalk(h('h2', { id: 'talk-title' }, 'I didn’t hear anything'),
+          h('button', { type: 'button', class: 'btn primary big', onclick: talk }, 'Try again'),
+          h('button', { type: 'button', class: 'btn big', onclick: () => typeIt({ dictate: true }) }, 'Use the keyboard'));
+      } else typeIt({ dictate: true, switched: true });
+    },
+  });
+}
+
+const stopHearing = () => { const e = hearing; hearing = null; e?.cancel(); };
+
+/** The text box. With dictate, it explains the keyboard microphone and goes by itself after a pause. */
+function typeIt({ dictate = false, switched = false } = {}) {
+  let timer;
+  let dictated = false;
+  let size = 0;
+  const go = () => { clearTimeout(timer); const t = box.value.trim(); if (!t) { box.focus(); return; } $('#talk').close(); submit(t, { spoken: dictated }); };
+  const box = h('textarea', {
+    id: 'say', rows: 3, enterKeyHint: 'go', autocapitalize: 'sentences', placeholder: 'The drill is in the blue bin in the garage',
+    oninput: () => {
+      const added = box.value.length - size;
+      size = box.value.length;
+      // The keyboard's microphone drops in whole words at once; fingers add a letter at a time.
+      if (dictate && added >= 4) dictated = true;
+      clearTimeout(timer);
+      const kind = parse(box.value, knownPlaces()).type;
+      if (dictated && !['unknown', 'empty'].includes(kind)) timer = setTimeout(() => { if (box.isConnected && $('#talk').open) go(); }, 2500);
+    },
+    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); go(); } },
+  });
+  openTalk(
+    h('h2', { id: 'talk-title' }, h('label', { htmlFor: 'say' }, dictate ? 'Tap the box, then the microphone' : 'Type it here')),
+    switched && h('p', { class: 'hint' }, 'This phone won’t let the app listen by itself, so we’ll use the keyboard’s microphone. I’ll remember that.'),
+    box,
+    dictate && h('div', { class: 'keyboard-help' }, keyboardArt(), h('p', {}, 'It’s at the bottom of the keyboard. Talk, then stop. I’ll do the rest.')),
+    h('button', { type: 'button', class: 'btn primary big', onclick: go }, 'Done'),
+    dictate && h('details', {}, h('summary', {}, 'No microphone on the keyboard?'), h('p', {}, 'On an iPhone, open Settings, General, Keyboard, and turn on Enable Dictation. Then come back here.')));
+  box.focus(); // straight from the tap, so the phone brings up its keyboard
+}
+
+// ---- the toolbox (menu) ----
+
+function openDrawer(e) {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  e.preventDefault();
+  const drawer = e.currentTarget;
+  drawer.classList.add('open');
+  setTimeout(() => { location.hash = drawer.getAttribute('href'); }, 240);
+}
+
+function viewMenu() {
+  const out = lentItems().length;
+  const places = new Set(items.filter((i) => latest(i)?.kind === 'put').map((i) => placeKey(latest(i).place) || NO_ROOM)).size;
+  const drawer = (href, label, hint, loud) => h('li', {}, h('a', { class: 'drawer', href, onclick: openDrawer },
+    h('span', { class: 'tape' }, label), h('span', { class: `drawer-hint${loud ? ' loud' : ''}` }, hint), h('span', { class: 'pull', 'aria-hidden': 'true' })));
+  const due = items.length > 0 && Number(flag('gb-changes') || 0) >= 10;
+  return h('div', { class: 'shop' },
+    h('div', { class: 'chest' },
+      h('div', { class: 'grip', 'aria-hidden': 'true' }),
+      h('header', { class: 'lid' },
+        h('h1', {}, h('span', { class: 'tape' }, 'Gear'), ' ', h('span', { class: 'tape room' }, 'Brain')),
+        h('button', { type: 'button', class: 'talk', onclick: talk }, h('span', { class: 'talk-mic' }, micArt()), h('span', {}, 'Tap to talk')),
+        h('p', { class: 'examples' }, '“The drill is in the blue bin in the garage”', h('br'), '“Where’s the drill?”'),
+        h('button', { type: 'button', class: 'type-link', onclick: () => { prime(); typeIt(); } }, 'Type it instead')),
+      h('ul', { class: 'drawers' },
+        drawer('#/find', 'Find it', items.length ? plural(items.length, 'thing') : 'Nothing yet'),
+        drawer('#/places', 'My places', places ? plural(places, 'place') : 'None yet'),
+        drawer('#/lent', 'Lent out', out ? `${out} out` : 'All home', out > 0),
+        drawer('#/backup', 'Backup', due ? 'Time to back up' : 'Settings', due))),
+    h('div', { class: 'casters', 'aria-hidden': 'true' }, h('i'), h('i')));
+}
+
+// ---- find ----
+
+function viewFind() {
+  const results = h('div', { 'aria-live': 'polite' });
+  const draw = () => {
+    const q = box.value.trim();
+    if (!q) { results.replaceChildren(items.length ? list([...items].sort(byName)) : h('p', {}, 'Nothing saved yet. Tap Talk and say where something is.')); return; }
+    const { sure, maybe } = lookup(q, items);
+    const there = items.filter((i) => latest(i)?.kind === 'put' && locationFits(q, latest(i).place, latest(i).spot));
+    const typing = items.filter((i) => [i.name, ...i.aliases].some((n) => n.toLowerCase().includes(q.toLowerCase())));
+    const found = [...new Set([...sure.map((m) => m.item), ...typing, ...maybe.map((m) => m.item), ...there])];
+    results.replaceChildren(found.length ? list(found) : h('p', {}, `Nothing like “${q}” yet.`));
+  };
+  const box = h('input', { id: 'find', type: 'search', placeholder: 'drill', autocomplete: 'off', enterKeyHint: 'search', oninput: draw,
+    onkeydown: (e) => { if (e.key === 'Enter' && box.value.trim()) submit(box.value); } });
+  draw();
+  return page('Find it', h('div', { class: 'field' }, h('label', { htmlFor: 'find' }, 'What are you looking for?'), box), results);
+}
+
+// ---- answers ----
+
+function viewAnswer() {
   const r = home.result;
-  if (!r) return null;
-  const saveInstead = h('button', { type: 'button', class: 'btn quiet', onclick: () => openForm({ kind: 'put', name: r.item, said: home.text }) }, `Save “${r.item}” as something new`);
+  if (!r) return viewMenu();
+  return page(r.type === 'saved' ? 'Saved' : 'Here it is', answerFor(r));
+}
+
+function answerFor(r) {
+  const saveInstead = h('button', { type: 'button', class: 'btn quiet', onclick: () => openForm({ kind: 'put', name: r.item, said: home.said }) }, `Save “${r.item}” as something new`);
   if (r.type === 'saved') {
     const item = items.find((i) => i.id === r.id);
-    return item && answer(item, 'Saved');
+    if (!item) return h('p', {}, 'That item was deleted.');
+    const picker = photoPicker(null, (data) => guard(async () => { await store({ ...items.find((i) => i.id === item.id) }, data); home.undo = null; toast('Photo saved'); render(); }));
+    db.getPhoto(item.id).then((data) => { picker.el.hidden = Boolean(data); });
+    return [answer(item, true), h('div', { class: 'actions' }, home.undo?.id === item.id && h('button', { type: 'button', class: 'btn', onclick: undo }, 'Undo')), picker.el];
   }
   if (r.type === 'ask') {
     const { sure, maybe } = lookup(r.item, items);
     if (sure.length) {
       return [
         sure.length > 1 && h('p', { class: 'note' }, `${sure.length} things match “${r.item}”`),
-        ...sure.slice(0, 5).map((m) => answer(m.item)),
+        ...sure.slice(0, 5).map((m, i) => answer(m.item, i === 0)),
         maybe.length > 0 && h('section', {}, h('h3', {}, 'Could also be'), list(maybe.slice(0, 4).map((m) => m.item))),
         r.bare && saveInstead,
       ];
     }
-    const others = maybe.length ? maybe.slice(0, 5).map((m) => m.item) : [];
+    const others = maybe.slice(0, 5).map((m) => m.item);
     return h('section', { class: 'answer' },
       h('h2', {}, `Nothing saved as “${r.item}”`),
       others.length ? [h('p', {}, 'The closest things I have:'), list(others)] : h('p', {}, 'Say where it is and I’ll remember it from now on.'),
       items.length > 0 && teach(r.item), saveInstead);
   }
   if (r.type === 'browse') {
-    const found = items.filter((i) => latest(i)?.kind === 'put' && locationFits(r.where, latest(i).place, latest(i).spot)).sort(byName);
+    const found = browse(r.where);
+    const rooms = new Set(found.map((i) => placeKey(latest(i).place) || NO_ROOM));
     return h('section', {}, h('h2', {}, `${plural(found.length, 'thing')} in ${r.where}`),
-      found.length ? list(found) : h('p', {}, 'Nothing saved there. Check the Places tab for the name you used.'));
+      found.length ? (rooms.size === 1 && inPlace([...rooms][0]).length === found.length ? roomDiagram([...rooms][0]) : list(found)) : h('p', {}, 'Nothing saved there. Check My places for the name you used.'));
   }
-  const lent = lentItems().filter((i) => r.type === 'lentAll' || compare(r.person, latest(i).person).score >= 0.6);
+  const lent = lentTo(r);
   const title = r.type === 'lentAll' ? `${plural(lent.length, 'thing')} lent out` : `${r.person} has ${plural(lent.length, 'thing')}`;
   return h('section', {}, h('h2', {}, title), lent.length > 0 && list(lent, (i) => `since ${niceDate(latest(i).date)}`));
 }
@@ -236,73 +511,7 @@ function teach(word) {
   return h('div', { class: 'field' }, h('label', { htmlFor: 'teach' }, `Saved under another name? Tell me what “${word}” is.`), select);
 }
 
-const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
-let ear = null;
-const KEYBOARD_HINT = 'Dictation isn’t available here. Tap the box above, then the microphone on your phone’s keyboard.';
-
-function listen() {
-  if (ear) { ear.stop(); return; }
-  const giveUp = () => { home.hint = KEYBOARD_HINT; ear = null; home.listening = false; render(); $('#say')?.focus(); };
-  if (!Speech) { giveUp(); return; }
-  const me = new Speech();
-  let heard = '';
-  let failed = '';
-  let alive = false;
-  me.lang = navigator.language || 'en-US';
-  me.interimResults = true;
-  me.onaudiostart = me.onstart = () => { alive = true; };
-  me.onresult = (e) => {
-    alive = true;
-    heard = [...e.results].map((r) => r[0].transcript).join(' ').trim();
-    home.text = heard;
-    if ($('#say')) $('#say').value = heard;
-  };
-  me.onerror = (e) => { failed = e.error; };
-  me.onend = () => {
-    if (ear !== me) return;
-    ear = null;
-    home.listening = false;
-    if (heard) return submit(heard);
-    if (failed && failed !== 'no-speech' && failed !== 'aborted') return giveUp();
-    home.hint = 'I didn’t hear anything. Tap the microphone and try again.';
-    return render();
-  };
-  ear = me;
-  home.listening = true;
-  home.hint = '';
-  try { me.start(); } catch { giveUp(); return; }
-  // Some phones accept the request and then never start.
-  setTimeout(() => { if (ear === me && !alive) { try { me.abort(); } catch { /* never started */ } giveUp(); } }, 8000);
-  render();
-}
-
-function viewHome() {
-  const box = h('textarea', {
-    id: 'say', rows: 2, value: home.text, placeholder: 'The drill is in the blue bin in the garage', enterKeyHint: 'go', autocapitalize: 'sentences',
-    oninput: (e) => { home.text = e.target.value; },
-    onkeydown: (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(box.value); } },
-  });
-  const examples = ['The drill is in the blue bin in the garage', 'I lent the ladder to Mike', 'Where’s the drill?'];
-  const recent = [...items].filter(latest).sort((a, b) => latest(b).ts - latest(a).ts).slice(0, 5);
-  return [
-    h('header', { class: 'pegboard' },
-      h('h1', {}, h('span', { class: 'tape' }, 'Gear'), ' ', h('span', { class: 'tape room' }, 'Brain')),
-      h('form', { class: 'say', onsubmit: (e) => { e.preventDefault(); submit(box.value); } },
-        h('label', { htmlFor: 'say' }, 'Tell me where something is, or ask'),
-        box,
-        h('div', { class: 'say-buttons' },
-          h('button', { type: 'button', class: `btn mic${home.listening ? ' on' : ''}`, onclick: listen }, home.listening ? 'Listening… tap to stop' : 'Dictate'),
-          h('button', { type: 'submit', class: 'btn primary' }, 'Go'))),
-      home.hint && h('p', { class: 'hint', role: 'status' }, home.hint)),
-    h('div', { class: 'pad' },
-      h('div', { 'aria-live': 'polite' }, homeResult()),
-      !home.result && (recent.length
-        ? h('section', {}, h('h3', {}, 'Latest'), list(recent))
-        : h('section', {}, h('h3', {}, 'Try one of these'), h('div', { class: 'examples' }, examples.map((x) => h('button', { type: 'button', class: 'example', onclick: () => { home.text = x; render(); $('#say').focus(); } }, x)))))),
-  ];
-}
-
-// ---- places ----
+// ---- places, drawn ----
 
 const NO_ROOM = '~none';
 const inPlace = (key) => items.filter((i) => latest(i)?.kind === 'put' && (placeKey(latest(i).place) || NO_ROOM) === key);
@@ -317,26 +526,48 @@ function viewPlaces() {
     groups.get(key).n++;
   }
   const sorted = [...groups].sort(([a, x], [b, y]) => (a === NO_ROOM) - (b === NO_ROOM) || x.name.localeCompare(y.name));
-  return page('Places', sorted.length
-    ? h('ul', { class: 'list' }, sorted.map(([key, g]) => h('li', {}, h('a', { class: 'row', href: `#/places/${encodeURIComponent(key)}` }, h('span', { class: `tape room${key === NO_ROOM ? ' blank' : ''}` }, g.name), h('span', { class: 'when' }, plural(g.n, 'thing'))))))
-    : h('p', {}, 'No places yet. They show up here as you save things.'),
-  items.length > 0 && h('section', {}, h('h3', {}, `Everything (${items.length})`), list([...items].sort(byName))));
+  return page('My places', sorted.length
+    ? h('ul', { class: 'rooms' }, sorted.map(([key, g]) => h('li', {}, h('a', { class: 'room-tile', href: `#/places/${encodeURIComponent(key)}` },
+      roomArt(key === NO_ROOM ? '' : g.name), h('span', { class: 'tape room' }, g.name), h('span', { class: 'when' }, plural(g.n, 'thing'))))))
+    : h('p', {}, 'No places yet. Say where something is, and its room gets drawn here.'));
 }
 
 function viewPlace(key) {
   const here = inPlace(key);
   const title = key === NO_ROOM ? 'No room given' : here.length ? latest(here[0]).place : 'Empty place';
+  return page(title, h('a', { class: 'back', href: '#/places' }, 'All places'), here.length ? roomDiagram(key) : h('p', {}, 'Nothing is here right now.'));
+}
+
+/** Draws a room: hooks and shelves up high, benches and drawers below, bins on the floor. With focus, points at one item. */
+function roomDiagram(key, focus) {
   const spots = new Map();
-  for (const i of here) {
-    const k = placeKey(latest(i).spot);
-    if (!spots.has(k)) spots.set(k, { name: latest(i).spot, items: [] });
-    spots.get(k).items.push(i);
+  for (const i of inPlace(key).sort(byName)) {
+    const { spot } = latest(i);
+    if (!spots.has(placeKey(spot))) spots.set(placeKey(spot), { name: spot, items: [] });
+    spots.get(placeKey(spot)).items.push(i);
   }
-  const sorted = [...spots.values()].sort((a, b) => !a.name - !b.name || a.name.localeCompare(b.name));
-  return page(title, h('a', { class: 'back', href: '#/places' }, 'All places'),
-    here.length ? sorted.map((s) => h('section', {}, h('h3', {}, s.name ? h('span', { class: 'tape' }, s.name) : 'No exact spot'),
-      h('ul', { class: 'list' }, s.items.sort(byName).map((i) => h('li', {}, h('a', { class: 'row', href: link(i) }, h('span', { class: 'row-main' }, h('span', { class: 'row-name' }, i.name), h('span', { class: 'when' }, niceDate(latest(i).date))), photoImg(i)))))))
-      : h('p', {}, 'Nothing is here right now.'));
+  let units = [...spots.values()].sort((a, b) => spotOrder(a.name, b.name));
+  const isHit = (u) => Boolean(focus) && u.items.some((i) => i.id === focus.id);
+  let hidden = 0;
+  if (focus) { // keep the picture small: the right spot and what's just above and below it
+    const at = units.findIndex(isHit);
+    hidden = units.length;
+    units = units.slice(Math.max(0, at - 1), at + 2);
+    hidden -= units.length;
+  }
+  const tag = (i, hit) => h('a', { class: `tag${hit ? ' here' : ''}`, href: link(i) }, photoImg(i, 'tag-photo'), i.name);
+  const name = key === NO_ROOM ? '' : latest(inPlace(key)[0])?.place;
+  return h('div', { class: 'roomview' },
+    h('div', { class: 'room-sign' }, roomArt(name), h('span', { class: 'tape room' }, name || 'No room given')),
+    h('div', { class: 'units' }, units.map((u) => {
+      const hit = isHit(u);
+      const rest = u.items.length - (hit ? 1 : 0);
+      const color = spotColor(u.name);
+      return h('section', { class: `unit k-${spotKind(u.name)}${color ? ` c-${color}` : ''}${hit ? ' hit' : ''}${focus && !hit ? ' dim' : ''}` },
+        h('div', { class: 'stuff' }, focus ? hit && [tag(focus, true), rest > 0 && h('span', { class: 'when' }, `and ${plural(rest, 'more thing')}`)] : u.items.map((i) => tag(i))),
+        h('div', { class: 'front' }, h('span', { class: 'tape' }, u.name || 'Somewhere in here')));
+    })),
+    hidden > 0 && h('a', { class: 'back', href: `#/places/${encodeURIComponent(key)}` }, `See ${plural(hidden, 'more spot')}`));
 }
 
 // ---- lent out ----
@@ -351,14 +582,14 @@ function viewLent() {
       tape(e, true),
       h('p', { class: 'when' }, `Since ${niceDate(e.date)}${n > 1 ? `, ${n} days` : ''}`),
       h('div', { class: 'actions' }, itemActions(i)));
-  }) : h('p', {}, 'Nobody has your stuff right now. To lend something, say “I lent the ladder to Mike.”'));
+  }) : h('p', {}, 'Nobody has your stuff right now. To lend something, tap Talk and say “I lent the ladder to Mike.”'));
 }
 
 // ---- one item ----
 
 function viewItem(id) {
   const item = items.find((i) => i.id === id);
-  if (!item) return page('Not found', h('p', {}, 'That item was deleted or never saved.'), h('a', { class: 'btn', href: '#/' }, 'Go to Ask'));
+  if (!item) return page('Not found', h('p', {}, 'That item was deleted or never saved.'), h('a', { class: 'btn', href: '#/' }, 'Back to the toolbox'));
   const name = h('input', { id: 'name', value: item.name, autocomplete: 'off' });
   const also = h('input', { id: 'also', value: item.aliases.join(', '), autocomplete: 'off', placeholder: 'drill, impact' });
   const photo = photoPicker(null, async (data) => guard(async () => { await store({ ...item }, data); toast(data ? 'Photo saved' : 'Photo removed'); render(); }));
@@ -438,6 +669,7 @@ async function shrink(file) {
  * f.name  = heard in a sentence, so work out which item it is, and ask when unsure
  */
 function openForm(f) {
+  stopAuto();
   const sheet = $('#sheet');
   const state = { kind: f.kind, photo: undefined, choice: null }; // choice: null, 'new', or an item id
   const fromSentence = !f.item;
@@ -524,19 +756,13 @@ function openForm(f) {
       date: date.value, ts: f.event?.ts || Date.now(), said: f.said || '',
     };
     const old = target();
-    const item = old ? { ...old, aliases: [...old.aliases], events: old.events.filter((e) => e.id !== entry.id).concat(entry) } : { id: newId(), name: label, aliases: [], events: [entry] };
-    // You said it's the same thing, so this word finds it from now on.
-    if (old && fromSentence && ![old.name, ...old.aliases].some((n) => nameKey(n) === nameKey(label))) item.aliases.push(label);
-    await store(item, state.photo);
-    sheet.close();
-    if (fromSentence) { home.result = { type: 'saved', id: item.id }; home.text = ''; if (location.hash.length > 2) location.hash = '#/'; }
-    toast(latest(item).id === entry.id || f.event ? 'Saved' : 'Saved to its history. A newer entry is still the current one.');
+    await commit({ old, label, entry, photo: state.photo, learn: fromSentence });
     render();
   });
 
   const picker = f.event ? null : photoPicker(null, (data) => { state.photo = data || undefined; });
   sheet.replaceChildren(h('form', { class: 'stack', onsubmit: (e) => { e.preventDefault(); save(); } },
-    h('h2', { id: 'sheet-title' }, f.title || 'Here’s what I understood'),
+    h('h2', { id: 'sheet-title' }, f.title || 'Check this'),
     fromSentence && f.said && h('q', {}, f.said),
     f.warning && h('p', { class: 'hint' }, f.warning),
     fromSentence && [field('Item', name), which],
@@ -545,7 +771,7 @@ function openForm(f) {
     h('div', { class: 'sheet-buttons' },
       h('button', { type: 'button', class: 'btn', onclick: () => sheet.close() }, 'Cancel'),
       h('button', { type: 'submit', class: 'btn primary' }, 'Save')),
-    fromSentence && f.said && f.name && h('button', { type: 'button', class: 'btn quiet', onclick: () => { sheet.close(); home.result = { type: 'ask', item: name.value.trim() || f.name }; render(); } }, 'I was asking, not saving'),
+    fromSentence && f.said && f.name && h('button', { type: 'button', class: 'btn quiet', onclick: () => { sheet.close(); show({ type: 'ask', item: name.value.trim() || f.name }); } }, 'I was asking, not saving'),
     f.event && f.item.events.length > 1 && twoTap('Delete this entry', 'Tap again to delete it', () => guard(async () => {
       await store({ ...f.item, events: f.item.events.filter((e) => e.id !== f.event.id) });
       sheet.close();
@@ -585,7 +811,10 @@ function viewBackup() {
       h('button', { type: 'button', class: 'btn primary', disabled: !items.length, onclick: () => guard(() => exportBackup(area)) }, `Export ${plural(items.length, 'item')}`),
       h('button', { type: 'button', class: 'btn', onclick: () => file.click() }, 'Import a backup')),
     file, area,
-    h('section', {}, h('h3', {}, 'About dictation'), h('p', {}, 'Gear Brain never sends your items or photos anywhere. If you tap Dictate, your phone or browser may send the sound to Apple or Google to turn it into words, the same as its own dictation.')));
+    h('section', { class: 'stack' }, h('h3', {}, 'Voice'),
+      h('button', { type: 'button', class: 'btn', role: 'switch', 'aria-checked': String(talksBack()), onclick: () => { setTalksBack(!talksBack()); prime(); render(); } }, talksBack() ? 'Talks back: on' : 'Talks back: off'),
+      canRetry() && h('button', { type: 'button', class: 'btn', onclick: () => { useKeyboard(false); talk(); } }, 'Try listening without the keyboard')),
+    h('section', {}, h('h3', {}, 'About dictation'), h('p', {}, 'Gear Brain never sends your items or photos anywhere. When you talk to it, your phone or browser may send the sound to Apple or Google to turn it into words, the same as its own dictation.')));
 }
 
 async function exportBackup(area) {
@@ -646,23 +875,23 @@ function render() {
   const [, tab = '', arg = ''] = location.hash.split('/');
   let id = arg;
   try { id = decodeURIComponent(arg); } catch { /* odd link */ }
-  const views = { '': viewHome, places: () => (id ? viewPlace(id) : viewPlaces()), lent: viewLent, backup: viewBackup, item: () => viewItem(id) };
-  $('#view').replaceChildren(...(views[tab] || viewHome)().flat(9).filter(Boolean));
-  document.querySelectorAll('#nav a').forEach((a) => {
-    if (a.dataset.tab === (tab || 'home')) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
-  });
+  const views = { '': viewMenu, find: viewFind, answer: viewAnswer, places: () => (id ? viewPlace(id) : viewPlaces()), lent: viewLent, backup: viewBackup, item: () => viewItem(id) };
+  const view = tab === 'answer' && !home.result ? viewMenu : views[tab] || viewMenu;
+  document.body.classList.toggle('menu', view === viewMenu);
+  $('#view').replaceChildren(...[view()].flat(9).filter(Boolean));
 }
 
 window.addEventListener('hashchange', () => {
-  if (ear) { const e = ear; ear = null; home.listening = false; e.abort(); }
   if ($('#sheet').open) $('#sheet').close();
+  if ($('#talk').open) $('#talk').close();
   render();
   window.scrollTo(0, 0);
 });
-// Tapping Ask again clears the last answer.
-$('#nav').addEventListener('click', (e) => {
-  if (e.target.dataset?.tab === 'home') { home.result = null; home.text = ''; home.hint = ''; if (location.hash.length <= 2) render(); }
-});
+$('#sheet').addEventListener('close', () => stopAuto());
+$('#talk').addEventListener('close', stopHearing);
+$('#talk-button').addEventListener('click', talk);
+// Any tap other than Talk lets an iPhone speak later on.
+document.addEventListener('click', (e) => { if (!e.target.closest('.talk, #talk-button, #talk')) prime(); });
 
 try {
   items = await db.allItems();
@@ -670,5 +899,9 @@ try {
 } catch (err) {
   console.error(err);
   $('#view').replaceChildren(...page('Can’t open storage', h('p', {}, 'This browser is blocking saved data. Turn off Private Browsing, then open Gear Brain again.')).flat(9));
+}
+if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+  // A new version just arrived: switch to it, unless something is open.
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!document.querySelector('dialog[open]') && !/input|textarea/i.test(document.activeElement?.tagName)) location.reload(); });
 }
 if ('serviceWorker' in navigator && !['localhost', '127.0.0.1'].includes(location.hostname)) navigator.serviceWorker.register('sw.js').catch(() => {});

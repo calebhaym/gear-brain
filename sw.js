@@ -1,6 +1,6 @@
 // Keeps a copy of the app so it opens with no signal. Raise VERSION with every update, or phones keep the old one.
-const VERSION = 'gear-brain-1';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'parse.js', 'match.js', 'db.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const VERSION = 'gear-brain-2';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'parse.js', 'match.js', 'db.js', 'voice.js', 'draw.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
