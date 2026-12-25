@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Gear Brain</title>
+<meta name="description" content="Remembers where you put things.">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#FFD100">
+<meta name="color-scheme" content="light">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Gear Brain">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="view" tabindex="-1"></main>
+<nav id="nav" aria-label="Main">
+  <a href="#/" data-tab="home">Ask</a>
+  <a href="#/places" data-tab="places">Places</a>
+  <a href="#/lent" data-tab="lent">Lent out</a>
+  <a href="#/backup" data-tab="backup">Backup</a>
+</nav>
+<dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<noscript>Gear Brain needs JavaScript turned on.</noscript>
+<script type="module" src="app.js"></script>
+</body>
+</html>
